@@ -1,6 +1,7 @@
-import { access, appendFile, mkdir, writeFile } from "node:fs/promises";
+import { watch, type FSWatcher } from "node:fs";
+import { access, appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 type CollaborationEvent = {
 	time: string;
@@ -220,13 +221,67 @@ function buildPiCheckPrompt(reason: string): string {
 }
 
 export default function piCollaborationExtension(pi: ExtensionAPI) {
+	let pendingWatcher: FSWatcher | undefined;
+	let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+	let lastWakeSignature = "";
+	let suppressWakeUntil = 0;
+
+	const triggerPiCheck = (reason: string, ctx: ExtensionContext) => {
+		if (ctx.isIdle()) {
+			pi.sendUserMessage(buildPiCheckPrompt(reason));
+		} else {
+			pi.sendUserMessage(buildPiCheckPrompt(reason), { deliverAs: "followUp" });
+		}
+	};
+
+	const schedulePendingWake = (ctx: ExtensionContext) => {
+		if (Date.now() < suppressWakeUntil) return;
+		if (wakeTimer) clearTimeout(wakeTimer);
+
+		wakeTimer = setTimeout(() => {
+			void (async () => {
+				const pendingPath = join(ctx.cwd, ".agent-collab", "events", "pending.jsonl");
+				const content = await readFile(pendingPath, "utf8").catch(() => "");
+				const signature = content.trim();
+				if (!signature || signature === lastWakeSignature) return;
+
+				lastWakeSignature = signature;
+				if (ctx.hasUI) {
+					ctx.ui.notify("Pending collaboration event detected. PI check queued.", "info");
+				}
+				triggerPiCheck("pending collaboration events", ctx);
+			})();
+		}, 500);
+	};
+
+	const startPendingWatcher = async (ctx: ExtensionContext) => {
+		const eventsDir = join(ctx.cwd, ".agent-collab", "events");
+		const pendingPath = join(eventsDir, "pending.jsonl");
+		if (!(await exists(pendingPath))) return;
+
+		pendingWatcher?.close();
+		pendingWatcher = watch(pendingPath, () => {
+			schedulePendingWake(ctx);
+		});
+		schedulePendingWake(ctx);
+	};
+
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.hasUI) {
 			ctx.ui.setStatus("pi-collab", "Collab curator available");
 		}
+
+		await startPendingWatcher(ctx);
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
+		if (wakeTimer) {
+			clearTimeout(wakeTimer);
+			wakeTimer = undefined;
+		}
+		pendingWatcher?.close();
+		pendingWatcher = undefined;
+
 		if (ctx.hasUI) {
 			ctx.ui.setStatus("pi-collab", undefined);
 		}
@@ -247,6 +302,7 @@ export default function piCollaborationExtension(pi: ExtensionAPI) {
 		description: "Initialize the PI collaboration protocol in this project",
 		handler: async (_args, ctx) => {
 			const created = await initializeProtocol(ctx.cwd);
+			suppressWakeUntil = Date.now() + 2000;
 			await appendCollaborationEvent(ctx.cwd, {
 				time: new Date().toISOString(),
 				from: "user",
@@ -261,6 +317,9 @@ export default function piCollaborationExtension(pi: ExtensionAPI) {
 			if (ctx.hasUI) {
 				ctx.ui.notify(`PI collaboration protocol initialized (${created.length} new files).`, "info");
 			}
+
+			await startPendingWatcher(ctx);
+			triggerPiCheck("pi-collab-init", ctx);
 		},
 	});
 
@@ -268,6 +327,7 @@ export default function piCollaborationExtension(pi: ExtensionAPI) {
 		description: "Request a PI collaboration state check",
 		handler: async (args, ctx) => {
 			const reason = args.trim() || "manual PI check";
+			suppressWakeUntil = Date.now() + 2000;
 			await appendCollaborationEvent(ctx.cwd, {
 				time: new Date().toISOString(),
 				from: "user",
@@ -280,11 +340,7 @@ export default function piCollaborationExtension(pi: ExtensionAPI) {
 				ctx.ui.notify("PI collaboration check queued.", "info");
 			}
 
-			if (ctx.isIdle()) {
-				pi.sendUserMessage(buildPiCheckPrompt(reason));
-			} else {
-				pi.sendUserMessage(buildPiCheckPrompt(reason), { deliverAs: "followUp" });
-			}
+			triggerPiCheck(reason, ctx);
 		},
 	});
 }

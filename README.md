@@ -63,6 +63,15 @@ The package creates and manages:
 - `/pi-collab-init`: initialize `.agent-collab/` in the current project.
 - `/pi-check [reason]`: append a PI check event and ask PI agent to curate state.
 
+## Auto Wake
+
+PI can wake automatically only while a Pi process is already running in the project.
+The extension watches `.agent-collab/events/pending.jsonl`. When Codex, Claude Code, or
+another process appends a pending event, the extension queues a PI check message.
+
+This does not start Pi from a closed terminal. It turns a running Pi session into a
+project steward that reacts to collaboration events.
+
 ## Protocol
 
 Execution agents read the short state files, not full history:
